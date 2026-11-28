@@ -3,14 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pocket Quarry</title>
+<title>Crumble Isle</title>
+<link rel="icon" href="./icon.svg" type="image/svg+xml">
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #11141b; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; touch-action: none; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #100c18; }
+  #game {
+    position: fixed; inset: 0;
+    width: 100%; height: 100%;
+    object-fit: contain; display: block;
+    touch-action: none; cursor: crosshair;
+    background: #100c18;
+  }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Pocket Quarry: dig through the block ground, place blocks and bring up six gems"></canvas>
+<canvas id="game" aria-label="Crumble Isle: a dusk island sandbox where the rim crumbles ring by ring and unsupported ground falls into the void"></canvas>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

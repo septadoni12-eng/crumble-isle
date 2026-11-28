@@ -1,99 +1,235 @@
-// The block grid: generation from a seed (rolling ground, a dirt crust over stone, sand pockets,
-// six gems in the stone and lava pools at the bottom), reading and writing cells, digging and
-// placing, and the twist: sand that nothing holds up falls, a tile at a time.
-import { AIR, BEDROCK, BLOCKS, DIRT, FALL_EVERY, GEM, GEMS, GRASS, LAVA, LAVA_POOLS, SAND, STONE, WORLD } from './config.js';
+// The island itself: a seeded mound of blocks floating in the dusk sky. generate() lays down the
+// grass/dirt/stone body, a handful of trees, buried sun-gem pockets and the unbreakable
+// Heartstone at the core, then measures every solid tile's shell depth (its distance in tiles
+// from the open air) — the rings the crumble scheduler peels off one at a time.
 
-export function createWorld(random) {
-  const w = WORLD.width;
-  const h = WORLD.height;
-  const cells = new Uint8Array(w * h);
-  const state = { cells, gems: [], surface: new Int16Array(w), fallClock: 0 };
+import { AIR, DIRT, GRASS, HEART, LEAVES, ORE, STONE, WOOD, WORLD } from './config.js';
+import { createRandom } from './random.js';
 
-  const index = (x, y) => y * w + x;
-  const inside = (x, y) => x >= 0 && y >= 0 && x < w && y < h;
-  const get = (x, y) => (inside(x, y) ? cells[index(x, y)] : BEDROCK);
+export function createWorld(seed) {
+  const width = WORLD.width;
+  const height = WORLD.height;
+  const key = seed >>> 0;
+  const grid = new Uint8Array(width * height);
+  const shell = new Int16Array(width * height);
+  const tops = new Int16Array(width);
+  const bottoms = new Int16Array(width);
+  const heart = { x: 0, y: 0 };
+  const ores = [];
+  const stats = { gems: 0, trees: 0, maxShell: 1 };
+
+  const inside = (x, y) => x >= 0 && y >= 0 && x < width && y < height;
+  const get = (x, y) => (inside(x, y) ? grid[y * width + x] : AIR);
   const set = (x, y, id) => {
-    if (inside(x, y)) cells[index(x, y)] = id;
+    if (inside(x, y)) grid[y * width + x] = id;
   };
-  const solid = (x, y) => BLOCKS[get(x, y)].solid;
+  const isSolid = (x, y) => get(x, y) !== AIR;
+  const shellAt = (x, y) => (inside(x, y) ? shell[y * width + x] : 0);
 
+  /** Lay the island down from the seed; reset() calls this, so a restart rebuilds the same place. */
   function generate() {
-    cells.fill(AIR);
-    state.gems.length = 0;
-    let ground = WORLD.surface;
-    for (let x = 0; x < w; x += 1) {
-      ground += Math.round((random() - 0.5) * 2.2);
-      ground = Math.max(WORLD.surface - 4, Math.min(WORLD.surface + 4, ground));
-      state.surface[x] = ground;
-      for (let y = ground; y < h; y += 1) {
-        const depth = y - ground;
-        set(x, y, depth === 0 ? GRASS : depth < 4 ? DIRT : STONE);
-      }
-      set(x, h - 1, BEDROCK);
-    }
-    // Sand pockets just under the crust.
-    for (let pocket = 0; pocket < 9; pocket += 1) {
-      const cx = Math.floor(random() * w);
-      const cy = state.surface[cx] + 3 + Math.floor(random() * 6);
-      for (let dy = -1; dy <= 1; dy += 1) for (let dx = -2; dx <= 2; dx += 1) if (get(cx + dx, cy + dy) === STONE) set(cx + dx, cy + dy, SAND);
-    }
-    // Lava pools near the bottom, each a shallow basin.
-    for (let pool = 0; pool < LAVA_POOLS; pool += 1) {
-      const cx = 6 + Math.floor(random() * (w - 12));
-      for (let dx = -3; dx <= 3; dx += 1) for (let dy = 0; dy < 2; dy += 1) set(cx + dx, h - 3 - dy, LAVA);
-    }
-    // The gems, spread across the width and buried in stone.
-    for (let gem = 0; gem < GEMS; gem += 1) {
-      const x = Math.floor(((gem + 0.5) / GEMS) * w + (random() - 0.5) * 6);
-      const y = state.surface[Math.max(0, Math.min(w - 1, x))] + 7 + Math.floor(random() * (h - WORLD.surface - 14));
-      set(x, y, GEM);
-      state.gems.push([x, y]);
-    }
-  }
+    const rnd = createRandom(key);
+    grid.fill(AIR);
+    ores.length = 0;
+    stats.trees = 0;
+    const cx = (width - 1) / 2;
+    const surface = WORLD.surface;
 
-  /** Dig the cell; returns the block that was there (grass digs out as dirt), or AIR when nothing could be dug. */
-  function dig(x, y) {
-    const id = get(x, y);
-    if (id === AIR || id === BEDROCK || id === LAVA || !inside(x, y)) return AIR;
-    set(x, y, AIR);
-    return id === GRASS ? DIRT : id;
-  }
+    // A smooth, seeded wobble for the surface and underside, so the silhouette is organic.
+    const knots = [];
+    for (let i = 0; i <= 10; i += 1) knots.push(rnd());
+    const wave = (t) => {
+      const s = Math.min(9.999, Math.abs(t) * 10);
+      const i = Math.floor(s);
+      const f = s - i;
+      const e = f * f * (3 - 2 * f);
+      return knots[i] + (knots[i + 1] - knots[i]) * e;
+    };
 
-  /** Place block `id` in an empty cell; false when the cell is taken. */
-  function place(x, y, id) {
-    if (!inside(x, y) || get(x, y) !== AIR) return false;
-    set(x, y, id);
-    return true;
-  }
+    tops.fill(-1);
+    bottoms.fill(-1);
+    for (let x = 0; x < width; x += 1) {
+      const nx = (x - cx) / (width * 0.47);
+      const hull = 1 - Math.pow(Math.min(1, Math.abs(nx)), 2.1);
+      if (hull <= 0.09) continue;
+      const top = Math.round(surface - hull * 2.4 + (wave(x / width) - 0.5) * 3.2);
+      const bottom = Math.round(surface + 3 + Math.pow(hull, 1.6) * 13 + (wave(x / width + 0.37) - 0.5) * 2);
+      tops[x] = top;
+      bottoms[x] = Math.max(bottom, top + 3);
+    }
 
-  /** The twist: every loose block with air (or lava) under it drops one tile. Returns how many fell. */
-  function settle(dt) {
-    state.fallClock += dt;
-    if (state.fallClock < FALL_EVERY) return 0;
-    state.fallClock -= FALL_EVERY;
-    let fell = 0;
-    for (let y = h - 2; y >= 0; y -= 1) {
-      for (let x = 0; x < w; x += 1) {
-        const id = get(x, y);
-        if (!BLOCKS[id].loose) continue;
-        const below = get(x, y + 1);
-        if (below === AIR || below === LAVA) {
-          set(x, y + 1, below === LAVA ? STONE : id);
-          set(x, y, AIR);
-          fell += 1;
+    // Make neighbouring columns overlap vertically so the body is one piece, edge to edge.
+    for (let pass = 0; pass < 3; pass += 1) {
+      for (let x = 0; x < width; x += 1) {
+        if (tops[x] < 0) continue;
+        for (const n of [x - 1, x + 1]) {
+          if (n < 0 || n >= width || tops[n] < 0) continue;
+          const lo = Math.max(tops[x], tops[n]);
+          const hi = Math.min(bottoms[x], bottoms[n]);
+          if (hi < lo) bottoms[x] = Math.max(bottoms[x], lo + 2);
         }
       }
     }
-    return fell;
+
+    for (let x = 0; x < width; x += 1) {
+      if (tops[x] < 0) continue;
+      const top = tops[x];
+      const bottom = Math.min(bottoms[x], height - 2);
+      for (let y = top; y <= bottom; y += 1) {
+        let id = STONE;
+        if (y === top) id = GRASS;
+        else if (y <= top + 3) id = DIRT;
+        grid[y * width + x] = id;
+      }
+    }
+
+    heart.x = Math.round(cx);
+    heart.y = Math.round((tops[heart.x] + bottoms[heart.x]) / 2);
+
+    // Trees: trunks rooted on the grass, a ragged crown of leaves above each one.
+    const grove = [];
+    const wanted = 4 + Math.floor(rnd() * 3);
+    for (let tries = 0; tries < 80 && grove.length < wanted; tries += 1) {
+      const x = 5 + Math.floor(rnd() * (width - 10));
+      if (tops[x] < 0) continue;
+      if (grove.some((g) => Math.abs(g - x) < 7)) continue;
+      if (Math.abs(x - heart.x) < 3) continue;
+      const trunkBottom = tops[x] - 1;
+      const trunkHeight = 3 + Math.floor(rnd() * 3);
+      if (trunkBottom - trunkHeight - 2 < 1) continue;
+      grove.push(x);
+      for (let i = 0; i < trunkHeight; i += 1) set(x, trunkBottom - i, WOOD);
+      const crownY = trunkBottom - trunkHeight;
+      for (let dy = -2; dy <= 1; dy += 1) {
+        for (let dx = -2; dx <= 2; dx += 1) {
+          if (Math.abs(dx) === 2 && (dy === -2 || dy === 1)) continue;
+          if (dx === 0 && dy === 1) continue;
+          const tx = x + dx;
+          const ty = crownY + dy;
+          if (get(tx, ty) === AIR) set(tx, ty, LEAVES);
+        }
+      }
+      stats.trees += 1;
+    }
+
+    // Sun-gem pockets: small clusters of ore buried in the stone, clear of the Heartstone.
+    const wantedPockets = 13;
+    let pockets = 0;
+    for (let tries = 0; tries < 500 && pockets < wantedPockets; tries += 1) {
+      const x = 4 + Math.floor(rnd() * (width - 8));
+      if (tops[x] < 0) continue;
+      const lo = tops[x] + 5;
+      const hi = bottoms[x] - 2;
+      if (hi - lo < 2) continue;
+      const y = lo + Math.floor(rnd() * (hi - lo));
+      if (get(x, y) !== STONE) continue;
+      if (Math.abs(x - heart.x) < 2 && Math.abs(y - heart.y) < 2) continue;
+      set(x, y, ORE);
+      ores.push({ x, y });
+      pockets += 1;
+      if (rnd() < 0.55) {
+        const nx = x + (rnd() < 0.5 ? -1 : 1);
+        if (get(nx, y) === STONE) {
+          set(nx, y, ORE);
+          ores.push({ x: nx, y });
+        }
+      }
+      if (rnd() < 0.3 && get(x, y + 1) === STONE) {
+        set(x, y + 1, ORE);
+        ores.push({ x, y: y + 1 });
+      }
+    }
+    stats.gems = ores.length;
+
+    // The Heartstone sits at the core and is never minable: the root of every support check.
+    set(heart.x, heart.y, HEART);
+    if (get(heart.x, heart.y - 1) === ORE) set(heart.x, heart.y - 1, STONE);
+    if (get(heart.x, heart.y + 1) === ORE) set(heart.x, heart.y + 1, STONE);
+
+    computeShell();
   }
 
-  /** The top solid cell of column x. */
-  function topAt(x) {
-    for (let y = 0; y < h; y += 1) if (solid(x, y)) return y;
-    return h - 1;
+  /**
+   * Distance, in tiles, from the island's rim to each solid tile: the outer skin is 1, the next
+   * ring 2, and so on inward. The rim is the sides and the underside — the sky above the grass is
+   * deliberately not a seed, so the crumble eats the island's edges and belly rather than skinning
+   * the top the player stands on. This is what the scheduler peels, ring by ring.
+   */
+  function computeShell() {
+    shell.fill(-1);
+    const queue = [];
+    for (let i = 0; i < grid.length; i += 1) {
+      if (grid[i] === AIR) {
+        shell[i] = 0;
+        queue.push(i);
+      }
+    }
+    for (let x = 0; x < width; x += 1) {
+      for (const y of [0, height - 1]) {
+        const i = y * width + x;
+        if (grid[i] !== AIR && shell[i] === -1) {
+          shell[i] = 1;
+          queue.push(i);
+        }
+      }
+    }
+    for (let y = 0; y < height; y += 1) {
+      for (const x of [0, width - 1]) {
+        const i = y * width + x;
+        if (grid[i] !== AIR && shell[i] === -1) {
+          shell[i] = 1;
+          queue.push(i);
+        }
+      }
+    }
+    let head = 0;
+    let max = 0;
+    while (head < queue.length) {
+      const i = queue[head];
+      head += 1;
+      const x = i % width;
+      const y = (i - x) / width;
+      const d = shell[i];
+      const next = d + 1;
+      const fromAir = grid[i] === AIR;
+      const visit = (nx, ny, dy) => {
+        if (!inside(nx, ny)) return;
+        // The open sky above a tile does not make it rim: the ground keeps its grass.
+        if (fromAir && dy === 1) return;
+        const j = ny * width + nx;
+        if (grid[j] === AIR || shell[j] !== -1) return;
+        shell[j] = next;
+        if (next > max) max = next;
+        queue.push(j);
+      };
+      visit(x + 1, y, 0);
+      visit(x - 1, y, 0);
+      visit(x, y + 1, 1);
+      visit(x, y - 1, -1);
+    }
+    stats.maxShell = Math.max(1, max);
+  }
+
+  /** The nearest patch of open ground above the Heartstone, for spawning and respawning. */
+  function safeSpawn() {
+    for (let r = 0; r <= 7; r += 1) {
+      const offsets = r === 0 ? [0] : [-r, r];
+      for (const dx of offsets) {
+        const x = heart.x + dx;
+        if (x < 1 || x > width - 2) continue;
+        for (let y = 1; y < height; y += 1) {
+          const id = get(x, y);
+          if (id === AIR) continue;
+          if (id === WOOD || id === LEAVES) break;
+          if (get(x, y - 1) === AIR && get(x, y - 2) === AIR) return { x: x - 0.36, y: y - 1.74 };
+          break;
+        }
+      }
+    }
+    return { x: heart.x - 0.36, y: heart.y - 2.1 };
   }
 
   generate();
-  return { state, get, set, solid, dig, place, settle, topAt, generate, width: w, height: h };
-}
 
+  return { width, height, seed: key, heart, ores, stats, tops, bottoms, get, set, isSolid, inside, shellAt, safeSpawn, generate };
+}
